@@ -173,42 +173,166 @@ function bundleItems(row){
 function specsLabel(row){
   return formats[row.type]+" · "+row.ram+" GB RAM · SSD "+storageLabel(row.ssd);
 }
+function planQuote(input,lots,peripherals){
+  // Eligibility is exact: each configuration shares the same pool of compatible lots.
+  const keyOf=row=>[row.type,row.tier,row.ram,row.ssd].join("|");
+  const groups=new Map();
+  for(const lot of [...lots].sort((a,b)=>a.price-b.price)){
+    if(!lot.stock||!catalog[lot.product])continue;
+    const key=keyOf({...lot,type:catalog[lot.product].type});
+    if(!groups.has(key))groups.set(key,{lots:[],used:0,stock:0});
+    const group=groups.get(key);
+    group.lots.push(lot);
+    group.stock+=lot.stock;
+  }
+  const keys=Object.keys(peripherals);
+  const stock=keys.map(key=>peripherals[key].stock);
+  const rows=input.profiles.map((row,index)=>{
+    const needs=keys.map(key=>Number(row[key])||0);
+    const fee=needs.reduce((sum,qty,i)=>sum+qty*peripherals[keys[i]].price,0);
+    return {index,qty:Number(row.qty),needs,fee,group:groups.get(keyOf(row))};
+  }).filter(row=>row.group);
+  const accessoryLimit=row=>Math.min(row.qty,...row.needs.map((qty,i)=>qty?Math.floor(stock[i]/qty):row.qty));
+  const changeStock=(row,qty)=>row.needs.forEach((need,i)=>{stock[i]-=need*qty;});
+  const best={qty:0,cost:0,counts:input.profiles.map(()=>0)};
+  const trial=best.counts.slice();
+  const budget=Number(input.budget);
+  let cost=0,quantity=0;
+  let steps=0;
+  let optimal=true;
+
+  // Start with a feasible low-cost allocation. The search below improves or proves it.
+  const choices=rows.flatMap(row=>row.group.lots.map(lot=>({row,lot,price:lot.price+row.fee})))
+    .sort((a,b)=>a.price-b.price);
+  const initialLots=new Map();
+  for(const {row,lot,price} of choices){
+    const used=initialLots.get(lot)||0;
+    const qty=Math.min(row.qty-trial[row.index],accessoryLimit(row),lot.stock-used,Math.floor((budget-cost)/price));
+    if(!qty)continue;
+    initialLots.set(lot,used+qty);
+    trial[row.index]+=qty;
+    changeStock(row,qty);
+    cost+=qty*price;
+    quantity+=qty;
+  }
+  Object.assign(best,{qty:quantity,cost,counts:trial.slice()});
+  for(const row of rows)changeStock(row,-trial[row.index]);
+  trial.fill(0);
+
+  function baseCost(group,count){
+    let skip=group.used,total=0;
+    for(const lot of group.lots){
+      const free=Math.max(0,lot.stock-skip);
+      skip=Math.max(0,skip-lot.stock);
+      const qty=Math.min(free,count);
+      total+=qty*lot.price;
+      count-=qty;
+      if(!count)break;
+    }
+    return total;
+  }
+
+  // Relax accessory sharing between the remaining profiles to get an optimistic bound.
+  function canImprove(index,qty,total){
+    const pending=new Map();
+    for(let i=index;i<rows.length;i++){
+      const row=rows[i], limit=accessoryLimit(row);
+      if(!limit||row.group.stock===row.group.used)continue;
+      if(!pending.has(row.group))pending.set(row.group,[]);
+      pending.get(row.group).push({limit,fee:row.fee});
+    }
+    const chunks=[];
+    for(const [group,options] of pending){
+      options.sort((a,b)=>a.fee-b.fee);
+      let skip=group.used,k=0;
+      for(const lot of group.lots){
+        let free=Math.max(0,lot.stock-skip);
+        skip=Math.max(0,skip-lot.stock);
+        while(free&&k<options.length){
+          const take=Math.min(free,options[k].limit);
+          chunks.push({take,price:lot.price+options[k].fee});
+          free-=take;
+          options[k].limit-=take;
+          if(!options[k].limit)k++;
+        }
+      }
+    }
+    for(const {take,price} of chunks.sort((a,b)=>a.price-b.price)){
+      const units=Math.min(take,Math.floor((budget-total)/price));
+      if(units>0&&qty+units>best.qty)return true;
+      if(units>0&&qty+units===best.qty&&total+units*price<best.cost)return true;
+      qty+=units;
+      total+=units*price;
+    }
+    return false;
+  }
+
+  function search(index,qty,total){
+    if(++steps>25000){optimal=false;return;}
+    if(qty>best.qty||qty===best.qty&&total<best.cost){
+      Object.assign(best,{qty,cost:total,counts:trial.slice()});
+    }
+    if(index===rows.length||!canImprove(index,qty,total))return;
+    const row=rows[index],group=row.group;
+    let cap=Math.min(accessoryLimit(row),group.stock-group.used);
+    // Skip unaffordable quantities without iterating through every unit.
+    let lower=0,upper=cap;
+    while(lower<upper){
+      const middle=Math.ceil((lower+upper)/2);
+      if(total+baseCost(group,middle)+row.fee*middle<=budget)lower=middle;
+      else upper=middle-1;
+    }
+    cap=lower;
+    for(let count=cap;count>=0&&optimal;count--){
+      const increment=baseCost(group,count)+row.fee*count;
+      trial[row.index]=count;
+      group.used+=count;
+      changeStock(row,count);
+      search(index+1,qty+count,total+increment);
+      changeStock(row,-count);
+      group.used-=count;
+    }
+    trial[row.index]=0;
+  }
+  search(0,0,0);
+  return {counts:best.counts,optimal};
+}
+
 function calculate(input,lots=inventory,peripherals=accessories){
   const budget=Number(input.budget);
-  let remaining=budget;
-  const profiles=input.profiles.map(row=>({...row,qty:Number(row.qty),assigned:0,lines:[]}));
-  const available=lots.map(lot=>({...lot}));
+  const plan=planQuote(input,lots,peripherals);
+  let total=0;
+  const profiles=input.profiles.map((row,index)=>({...row,qty:Number(row.qty),assigned:plan.counts[index],lines:[]}));
+  const available=lots.map(lot=>({...lot})).sort((a,b)=>a.price-b.price);
   const extras=Object.fromEntries(Object.entries(peripherals).map(([key,item])=>[key,{...item,units:0,subtotal:0}]));
   const groups={};
-  const candidates=profiles.flatMap(row=>{
+  for(const row of profiles){
     const keys=bundleItems(row);
-    const extrasPrice=keys.reduce((sum,key)=>sum+Number(row[key])*extras[key].price,0);
-    return available.filter(lot=>catalog[lot.product].type===row.type&&lot.tier===row.tier&&lot.ram===Number(row.ram)&&lot.ssd===Number(row.ssd))
-      .map(lot=>({row,lot,keys,unitPrice:lot.price+extrasPrice}));
-  }).sort((a,b)=>a.unitPrice-b.unitPrice);
-  for(const {row,lot,keys,unitPrice} of candidates){
-    const units=Math.min(row.qty-row.assigned,lot.stock,Math.floor(remaining/unitPrice),
-      ...keys.map(key=>Math.floor(extras[key].stock/Number(row[key]))));
-    if(units<=0)continue;
-    const subtotal=units*lot.price;
-    row.lines.push({product:lot.product,price:lot.price,units,subtotal,unitPrice});
-    row.assigned+=units;
-    lot.stock-=units;
-    remaining-=units*unitPrice;
+    const fee=keys.reduce((sum,key)=>sum+Number(row[key])*extras[key].price,0);
+    let pending=row.assigned;
+    for(const lot of available){
+      if(!pending)break;
+      if(!lot.stock||catalog[lot.product]?.type!==row.type||lot.tier!==row.tier||lot.ram!==Number(row.ram)||lot.ssd!==Number(row.ssd))continue;
+      const units=Math.min(pending,lot.stock),subtotal=units*lot.price,unitPrice=lot.price+fee;
+      row.lines.push({product:lot.product,price:lot.price,units,subtotal,unitPrice});
+      lot.stock-=units;
+      pending-=units;
+      total+=units*unitPrice;
+      const group=groups[lot.product]??={units:0,subtotal:0,lines:[]};
+      group.units+=units;
+      group.subtotal+=subtotal;
+      group.lines.push({profile:row.name,units,price:lot.price,specs:specsLabel(row)});
+    }
     for(const key of keys){
-      const used=units*Number(row[key]);
+      const used=row.assigned*Number(row[key]);
       extras[key].stock-=used;
       extras[key].units+=used;
       extras[key].subtotal+=used*extras[key].price;
     }
-    const group=groups[lot.product]??={units:0,subtotal:0,lines:[]};
-    group.units+=units;
-    group.subtotal+=subtotal;
-    group.lines.push({profile:row.name,units,price:lot.price,specs:specsLabel(row)});
   }
-  const requested=profiles.reduce((total,row)=>total+row.qty,0);
-  const assigned=profiles.reduce((total,row)=>total+row.assigned,0);
-  return {profiles,groups,extras,requested,assigned,remaining,budget,total:budget-remaining};
+  const requested=profiles.reduce((sum,row)=>sum+row.qty,0);
+  const assigned=profiles.reduce((sum,row)=>sum+row.assigned,0);
+  return {profiles,groups,extras,requested,assigned,remaining:budget-total,budget,total,optimal:plan.optimal};
 }
 function renderResults(){
   const cards=Object.entries(report.groups).map(([key,group])=>{
@@ -234,6 +358,7 @@ function renderResults(){
     '<div class="summary-grid"><div class="summary-item"><span>Equipos cotizados</span><strong>'+report.assigned+' de '+report.requested+'</strong></div>'+
     '<div class="summary-item"><span>Total estimado</span><strong>'+money(report.total)+'</strong></div>'+
     '<div class="summary-item"><span>Saldo disponible</span><strong>'+money(report.remaining)+'</strong></div></div>'+
+    '<p class="report-note">'+(report.optimal?"Se priorizó cubrir la mayor cantidad de equipos y, para esa cantidad, el menor costo.":"Se encontró una combinación válida dentro del presupuesto. Quedó pendiente comprobar si existe una mejor.")+'</p>'+
     (cards?'<div class="quote-grid">'+cards+'</div>':'')+
     (extras?'<div class="accessory-list"><h4>Accesorios incluidos</h4><div class="scroll"><table><thead><tr><th>Accesorio</th><th>Cantidad</th><th>Precio unitario</th><th>Subtotal</th></tr></thead><tbody>'+extras+'</tbody></table></div></div>':'')+
     (pending?'<p class="pending">'+pending+' '+(pending===1?'equipo pendiente':'equipos pendientes')+' por disponibilidad de equipos o accesorios, o por presupuesto.</p>':'')+
@@ -312,8 +437,9 @@ function download(){
     "SWEETIE · SOLICITUD PRELIMINAR DE COTIZACIÓN",
     "Para: partner Dell Gold o Authorized",
     "Empresa: "+data.company,"Sede: "+(data.city||"Por confirmar"),
-    "Inventario y precios de prueba. Favor de confirmar los importes y la disponibilidad.",
+    (report.userId?"Inventario de Sweetie.":"Inventario local de demostración.")+" Favor de confirmar los importes y la disponibilidad.",
     "Equipos cotizados: "+report.assigned+" de "+report.requested,
+    report.optimal?"Criterio: mayor cobertura al menor costo posible para esa cantidad.":"Cotización válida. La mejor combinación quedó pendiente de confirmar.",
     "Total estimado: "+money(report.total)+" MXN",
     "Presupuesto: "+money(report.budget)+" MXN · Saldo: "+money(report.remaining)+" MXN","",
     ...report.profiles.flatMap(row=>[
@@ -409,18 +535,43 @@ function interpretMix(text){
       return {error:"Revisa la cantidad solicitada de monitores. Puedes incluir hasta dos por equipo."};
     }
   }
+  let review=false;
+  let usedDefaults=false;
   const profiles=groups.flatMap((group,index)=>{
     const label=group.type==="desktop"?"Escritorios":"Laptops";
-    const row={...blankProfile(),name:label,type:group.type,tier:"standard",ram:16,ssd:512,accessoriesConfirmed:true};
+    // Read explicit hardware requirements in each group. A detached clause
+    // in a mixed request needs review unless it names the target group.
+    const scope=text.slice(group.end,groups[index+1]?.start??text.length);
+    const multi=groups.length>1;
+    const [attached]=scope.split(/[;.]|,(?!\d)/);
+    const specification=multi?attached:scope;
+    if(multi&&/\b(?:ram|ssd|teclados?|mouse|raton|diademas?|headsets?|core\s+[57]|i[57])\b/.test(scope.slice(attached.length))){
+      review=true;
+    }
+    const ramText=specification.match(/\b(\d+)\s*gb(?:\s+de)?\s+ram\b|\bram\s*(?:de\s+|:\s*)?(\d+)\s*gb\b/);
+    const ssdText=specification.match(/\bssd\s*(?:de\s+|:\s*)?([\d.]+)\s*(gb|tb)\b|\b([\d.]+)\s*(gb|tb)(?:\s+de)?\s+ssd\b/);
+    const ram=ramText?Number(ramText[1]??ramText[2]):16;
+    const ssd=ssdText?Number(ssdText[1]??ssdText[3])*((ssdText[2]??ssdText[4])==="tb"?1024:1):512;
+    const cpu=specification.match(/\b(?:i[3579]|core\s+(?:ultra\s+)?[3579])\b/)?.[0];
+    if(!ramOptions.includes(ram)||!ssdOptions.includes(ssd)||/\bram\b/.test(specification)&&!ramText||
+      /\bssd\b/.test(specification)&&!ssdText||cpu&&/[39]$/.test(cpu))review=true;
+    if(!ramText||!ssdText)usedDefaults=true;
+    const row={...blankProfile(),name:label,type:group.type,tier:cpu?(/[7]$/.test(cpu)?"advanced":"standard"):ram===32?"advanced":"standard",
+      ram:ramOptions.includes(ram)?ram:"",ssd:ssdOptions.includes(ssd)?ssd:"",accessoriesConfirmed:true};
+    for(const [key,terms] of Object.entries({keyboard:"teclados?",mouse:"mouse|raton",headset:"diademas?|headsets?"})){
+      const term=new RegExp("\\b(?:"+terms+")\\b");
+      if(!term.test(specification))continue;
+      if(new RegExp("\\b(?:sin|ningun)\\s+(?:"+terms+")\\b").test(specification))continue;
+      // Only auto-apply accessories described for the whole profile.
+      if(/\b(?:la mitad|solo|solamente|\d+\s+de\s+los|\d+\s*%)\b/.test(specification)){review=true;continue;}
+      row[key]=1;
+    }
     if(index!==monitoredGroup)return [{...row,qty:group.qty}];
     const rows=[{...row,name:label+" con monitor",qty:monitoredQty,monitor:monitorsPerUnit}];
     if(group.qty>monitoredQty)rows.push({...row,name:label+" sin monitor",qty:group.qty-monitoredQty});
     return rows;
   });
-  if(/\b(?:ram|ssd|teclados?|mouse|raton|diademas?|headsets?)\b/.test(text)){
-    return {profiles,budget,review:true};
-  }
-  return {profiles,budget};
+  return {profiles,budget,review,usedDefaults};
 }
 function capture(message){
   const norm=message.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
@@ -436,9 +587,9 @@ function capture(message){
     invalidate();persist();renderCase();showTab(false);
     const summary=mix.profiles.map(row=>row.qty+" "+row.name.toLowerCase()).join(", ");
     say("Capturé "+summary+(data.budget?" con presupuesto de "+money(Number(data.budget))+" MXN.":". Falta el presupuesto.")+
-      " Usé 16 GB de RAM y SSD de 512 GB como configuración inicial.");
+      (mix.usedDefaults?" Para la RAM o el SSD que no indicaste, usé 16 GB o 512 GB, respectivamente.":""));
     if(mix.review){
-      say("Revisa en Datos del caso la RAM, el SSD y cualquier accesorio adicional que hayas mencionado antes de calcular.");
+      say("Hay requisitos que necesitan confirmación. Revisa la configuración y los accesorios por perfil en Datos del caso antes de cotizar.");
     }else if(data.budget){
       generate(true);
     }
