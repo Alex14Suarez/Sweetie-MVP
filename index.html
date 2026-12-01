@@ -122,7 +122,7 @@ function showTab(results){
   id("edit-tab").setAttribute("aria-pressed",!results);
   id("result-tab").setAttribute("aria-pressed",results);
 }
-function invalidate(){quoteRequest++;report=null;id("result-tab").disabled=true;}
+function invalidate(){quoteRequest++;report=null;id("result-tab").disabled=true;id("review").replaceChildren();showTab(false);}
 function say(text,sender="assistant"){
   const message=document.createElement("div");
   message.className="msg "+sender;
@@ -395,7 +395,8 @@ async function generate(scroll=false){
     return;
   }
   id("warning").textContent="";
-  const request=++quoteRequest;
+  invalidate();
+  const request=quoteRequest;
   const input=structuredClone(data);
   try{
     const cloud=await getQuoteInventory();
@@ -495,9 +496,8 @@ function interpretMix(text){
   if(total&&Number(total[1])!==groups.reduce((sum,group)=>sum+group.qty,0)){
     return {error:"El total de equipos no coincide con las cantidades de escritorios y laptops. Confirma cuántos necesitas de cada tipo."};
   }
-  const budgetMatch=text.match(/\bpresupuesto\s*(?:(?:de|es)\s*)?[:=]?\s*\$?\s*(\d[\d,.]*(?:\s*(?:millones|millon|mil)\b)?)/);
-  const budget=budgetMatch?amount(budgetMatch[1].replace(/[,.]$/,"")):null;
-  if(budgetMatch&&(!budget||budget>1e9))return {error:"Indica un presupuesto válido en pesos mexicanos."};
+  const budget=readBudget(text);
+  if(budget!==null&&(budget<1||budget>1e9))return {error:"Indica un presupuesto válido en pesos mexicanos."};
   const monitor=text.match(/\bmonitor(?:es)?\b/);
   let monitoredGroup=-1;
   let monitoredQty=0;
@@ -573,26 +573,173 @@ function interpretMix(text){
   });
   return {profiles,budget,review,usedDefaults};
 }
+function readBudget(text){
+  const value=text.match(/\bpresupuesto(?:\s+(?:de|es|a|en|hasta|por)){0,2}\s*[:=]?\s*\$?\s*(\d[\d,.]*(?:\s*(?:millones|millon|mil)\b)?)/)?.[1]
+    ??text.match(/\b(?:con|hasta|tengo|solo|dispongo de)\s+\$?\s*(\d[\d,.]*(?:\s*(?:millones|millon|mil)\b)?)\s*(?:mxn|pesos)\b/)?.[1];
+  if(!value)return null;
+  const clean=value.replace(/[,.]$/,"");
+  return amount(/^\d{1,3}(?:\.\d{3})+$/.test(clean)?clean.replaceAll(".",""):clean);
+}
+function normalizeMessage(text){
+  return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/\bescritoprios?\b/g,"escritorio");
+}
+function editQuote(text){
+  const rows=structuredClone(data.profiles);
+  const budget=readBudget(text);
+  const typePattern="escritorios?|laptops?|portatiles?|portatil";
+  const type=word=>word.startsWith("escritorio")?"desktop":"laptop";
+  const action=text.match(/\b(agrega(?:r|me|le|les)?|anade(?:me|le|les)?|suma|incluye(?:me|le|les)?|quita(?:r|me|le|les)?|elimina|resta|cambia(?:r|me|le|les)?|ajusta|sube|baja|pon(?:me|le|les)?)\b/)?.[1];
+  const remove=Boolean(action&&/^(quita|elimina|resta)/.test(action));
+  const add=Boolean(action&&/^(agrega|anade|suma|incluye)/.test(action));
+  const askedBudget=/\bpresupuesto\b/.test(text);
+  if(askedBudget&&budget===null&&!/\bmismo presupuesto\b/.test(text)){
+    return {error:"Indícame a cuánto quieres cambiar el presupuesto en pesos."};
+  }
+  if(budget!==null&&(budget<1||budget>1e9))return {error:"Indica un presupuesto válido en pesos mexicanos."};
+  const changed=[];
+  if(budget!==null)changed.push("presupuesto de "+money(budget)+" MXN");
+
+  const parts={monitor:"monitor(?:es)?",keyboard:"teclados?",mouse:"mouse|raton(?:es)?",headset:"diademas?|headsets?"};
+  const edits=Object.entries(parts).filter(([,pattern])=>new RegExp("\\b(?:"+pattern+")\\b").test(text));
+  const mentions=[...new Set([...text.matchAll(new RegExp("\\b("+typePattern+")\\b","g"))].map(match=>type(match[1])))];
+  const qtyChange=text.match(new RegExp("\\b(\\d+)\\s+(?:(?:equipos|computadoras|pcs)\\s+(?:de\\s+)?)?("+typePattern+")\\b"));
+  const ram=text.match(/\b(\d+)\s*gb(?:\s+de)?\s+ram\b|\bram\s*(?:de\s+|a\s+)?(\d+)\s*gb\b/);
+  const ssd=text.match(/\bssd\s*(?:de\s+|a\s+)?([\d.]+)\s*(gb|tb)\b|\b([\d.]+)\s*(gb|tb)(?:\s+de)?\s+ssd\b/);
+  if(edits.length||ram||ssd){
+    const newDevices=add&&qtyChange&&/^\s+(?:con|que lleven|que tengan)\b/.test(text.slice(qtyChange.index+qtyChange[0].length));
+    const names=rows.map((row,index)=>({name:normalizeMessage(row.name||""),index}))
+      .filter(row=>row.name&&row.name!=="escritorios"&&row.name!=="laptops"&&text.includes(row.name))
+      .sort((a,b)=>b.name.length-a.name.length);
+    const every=/\b(?:todos|todas|cada perfil)\b/.test(text);
+    const byType=rows.map((row,i)=>mentions.includes(row.type)?i:-1).filter(i=>i>=0);
+    let target=!every&&names.length?names.filter(row=>row.name.length===names[0].name.length).map(row=>row.index):mentions.length?
+      byType:every||rows.length===1?rows.map((_,i)=>i):[];
+    if(newDevices){
+      const wanted=type(qtyChange[2]), qty=Number(qtyChange[1]);
+      if(!qty||qty>100000)return {error:"Indica entre 1 y 100,000 equipos por perfil."};
+      const base=target.length===1?rows[target[0]]:null;
+      rows.push({...blankProfile(),name:wanted==="desktop"?"Escritorios adicionales":"Laptops adicionales",
+        qty,type:wanted,tier:base?.tier||"standard",ram:base?.ram||16,ssd:base?.ssd||512,accessoriesConfirmed:true});
+      target=[rows.length-1];
+    }
+    if(!target.length||target.length>1&&qtyChange){
+      return {error:"Dime a qué perfil quieres aplicar el cambio, por ejemplo «agrega un monitor a los escritorios» o «quita el mouse de todos los equipos»."};
+    }
+    const ramValue=ram&&Number(ram[1]??ram[2]);
+    const ssdValue=ssd&&Number(ssd[1]??ssd[3])*((ssd[2]??ssd[4])==="tb"?1024:1);
+    if(ram&&!ramOptions.includes(ramValue)||ssd&&!ssdOptions.includes(ssdValue))
+      return {error:"La RAM disponible es de 8, 16 o 32 GB y el SSD de 256 GB, 512 GB o 1 TB."};
+    const count=Number(qtyChange?.[1]||0);
+    if(qtyChange&&count<1)return {error:"Indica cuántos equipos deben llevar ese cambio."};
+    const monitorText=text.match(/\b(\d+|uno?|dos)\s+monitor(?:es)?\b/)?.[1];
+    const monitorQty=monitorText==="dos"?2:/^\d+$/.test(monitorText||"")?Number(monitorText):1;
+    if(edits.some(([key])=>key==="monitor")&&!remove&&(monitorQty<1||monitorQty>2))
+      return {error:"Indica uno o dos monitores por equipo. Si solo una parte los necesita, indica cuántos equipos."};
+    let modified=0;
+    for(const i of target){
+      const row=rows[i], quantity=Number(row.qty);
+      if(!quantity||count>quantity)return {error:"La cantidad indicada supera los equipos de ese perfil."};
+      const changes={};
+      if(ram)changes.ram=ramValue;
+      if(ssd)changes.ssd=ssdValue;
+      for(const [key,pattern] of edits){
+        const negative=new RegExp("\\b(?:sin|quita(?:r|le|les)?(?:\\s+el|\\s+la)?)\\s+(?:"+pattern+")\\b").test(text);
+        changes[key]=remove||negative?0:key==="monitor"?monitorQty:1;
+      }
+      if(edits.length)changes.accessoriesConfirmed=true;
+      if(Object.entries(changes).every(([key,value])=>String(row[key])===String(value)))continue;
+      const units=count||quantity;
+      if(units<quantity){
+        rows[i]={...row,qty:quantity-units};
+        rows.push({...row,...changes,name:(row.name||"Equipos").slice(0,62)+" (ajustados)",qty:units});
+      }else Object.assign(row,changes);
+      modified+=units;
+    }
+    if(newDevices)changed.push("adición de "+qtyChange[1]+" equipos con los requisitos indicados");
+    else if(modified)changed.push("requisitos de "+modified+" equipos");
+    else if(!changed.length)return {unchanged:true};
+  }else if(qtyChange){
+    const wanted=type(qtyChange[2]), count=Number(qtyChange[1]);
+    const matches=rows.filter(row=>row.type===wanted&&Number(row.qty)>0);
+    if(!count||count>100000)return {error:"Indica entre 1 y 100,000 equipos por perfil."};
+    if(matches.length>1)return {error:"Ese tipo de equipo aparece en varios perfiles. Ajusta la cantidad del perfil en Datos del caso."};
+    const row=matches[0];
+    if(!row&&!add)return {error:"Ese tipo de equipo no está en la cotización actual."};
+    if(!row)rows.push({...blankProfile(),name:wanted==="desktop"?"Escritorios":"Laptops",type:wanted,qty:count,tier:"standard",ram:16,ssd:512,accessoriesConfirmed:true});
+    else{
+      const quantity=Number(row.qty), next=remove?quantity-count:add?quantity+count:count;
+      if(next<0||next>100000)return {error:"El cambio deja una cantidad fuera del rango del perfil."};
+      if(next===0)rows.splice(rows.indexOf(row),1);
+      else row.qty=next;
+    }
+    changed.push((remove?"retiro":add?"adición":"cantidad")+" de "+count+" "+(wanted==="desktop"?"escritorios":"laptops")+
+      (!row?" con 16 GB de RAM y SSD de 512 GB":""));
+  }
+  if(!changed.length)return null;
+  return {case:{...data,budget:budget??data.budget,profiles:rows.length?rows:[blankProfile()]},changed};
+}
+function applyChatCase(next,message,recalculate=true){
+  data={...next,demo:false,company:next.demo?"Solicitud por chat":next.company};guided=null;invalidate();persist();renderCase();
+  id("warning").textContent="";
+  say(message);
+  if(!recalculate)return;
+  if(data.budget&&data.profiles.every(row=>Number(row.qty)>0&&row.type&&row.tier&&row.ram&&row.ssd)){
+    void generate(true);
+  }else say("Faltan datos para cotizar. Puedes completarlos en Datos del caso.");
+}
 function capture(message){
-  const norm=message.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
-  if(/^(?:generar|ver|calcular) (?:la )?(?:cotizacion|propuesta)$|^cotizar$/.test(norm)){generate(true);return;}
-  const mix=!guided||/\b(?:necesito|requiero|presupuesto)\b/.test(norm)
-    ?interpretMix(norm.replace(/\bescritoprios?\b/g,"escritorio")):null;
+  const norm=normalizeMessage(message);
+  if(/^(?:generar|ver|calcular|recalcular) (?:la )?(?:cotizacion|propuesta)$|^cotizar$/.test(norm)){void generate(true);return;}
+  const fresh=/\b(?:nueva cotizacion|nuevo pedido|nuevo caso|otra cotizacion|otro pedido|desde cero|empezar de nuevo)\b/.test(norm);
+  const clear=/^(?:borra|borrar|elimina|eliminar|descarta|descartar|reinicia|reiniciar)\s+(?:la\s+)?(?:cotizacion|propuesta|solicitud|caso)(?:\s+(?:anterior|actual))?[.!]?$/.test(norm);
+  if(/^(?:[¿?]\s*)?(?:como\b|por que\b|explica\b|que significa\b)/.test(norm)&&!readBudget(norm)){
+    say(fresh?"Escribe «nueva cotización» y dime cuántos equipos necesitas y tu presupuesto.":"El cálculo busca surtir la mayor cantidad de estaciones completas y después minimizar el costo con el inventario disponible.");
+    return;
+  }
+  if(/^(?:[¿?]\s*)?(?:cuanto cuesta|cual es el total|que incluye|cuantos equipos)\b/.test(norm)&&report){
+    say("La cotización actual cubre "+report.assigned+" de "+report.requested+" equipos por "+money(report.total)+" MXN.");
+    showTab(true);return;
+  }
+  if(clear||fresh&&!/\d/.test(norm)){
+    applyChatCase({company:"",city:"",budget:"",demo:false,profiles:[blankProfile()]},
+      "Limpié la cotización en pantalla. ¿Qué equipos necesitas y con qué presupuesto?",false);
+    return;
+  }
+  const fullRequest=/^(?:hola[, ]+)?(?:ahora\s+)?(?:necesito|requiero|quiero|cotiza(?:me)?)\s+\d+\s+/.test(norm);
+  const amend=!fresh&&!fullRequest&&(/\b(?:agrega(?:r|me|le|les)?|anade(?:me|le|les)?|suma|incluye(?:me|le|les)?|quita(?:r|me|le|les)?|elimina|resta|cambia(?:r|me|le|les)?|ajusta|sube|baja|pon(?:me|le|les)?)\b/.test(norm)||
+    /^(?:ahora\s+)?(?:con (?:un )?)?presupuesto\b/.test(norm));
+  if(amend&&(!guided||report||/\b(?:agrega|quita|cambia|ajusta|sube|baja)\b/.test(norm))){
+    const edit=editQuote(norm);
+    if(edit?.error){say(edit.error);return;}
+    if(edit?.unchanged){say("La cotización actual ya tiene esos requisitos.");return;}
+    if(edit){applyChatCase(edit.case,"Actualicé "+edit.changed.join(" y ")+".");return;}
+    say("Dime qué quieres cambiar, por ejemplo el presupuesto, la cantidad o los accesorios.");
+    return;
+  }
+  const mix=!guided||fresh||/\b(?:necesito|requiero|presupuesto)\b/.test(norm)?interpretMix(norm):null;
   if(mix){
     if(mix.error){say(mix.error);return;}
     const previous=data;
-    data={...previous,company:previous.demo||!previous.company?"Solicitud por chat":previous.company,
-      city:previous.demo?"":previous.city,budget:mix.budget??(previous.demo?"":previous.budget),demo:false,profiles:mix.profiles};
-    guided=null;
-    invalidate();persist();renderCase();showTab(false);
+    const budget=mix.budget??(/\bmismo presupuesto\b/.test(norm)?previous.budget:"");
+    const next={company:previous.demo||!previous.company?"Solicitud por chat":previous.company,
+      city:previous.demo?"":previous.city,budget,demo:false,profiles:mix.profiles};
     const summary=mix.profiles.map(row=>row.qty+" "+row.name.toLowerCase()).join(", ");
-    say("Capturé "+summary+(data.budget?" con presupuesto de "+money(Number(data.budget))+" MXN.":". Falta el presupuesto.")+
-      (mix.usedDefaults?" Para la RAM o el SSD que no indicaste, usé 16 GB o 512 GB, respectivamente.":""));
-    if(mix.review){
-      say("Hay requisitos que necesitan confirmación. Revisa la configuración y los accesorios por perfil en Datos del caso antes de cotizar.");
-    }else if(data.budget){
-      generate(true);
+    applyChatCase(next,"Reemplacé la cotización en pantalla. Capturé "+summary+
+      (budget?" con presupuesto de "+money(Number(budget))+" MXN.":". Indica el presupuesto para calcularla.")+
+      (mix.usedDefaults?" Para la RAM o el SSD que omitiste, usé 16 GB o 512 GB, respectivamente.":""),!mix.review);
+    if(mix.review)say("Hay requisitos que necesitan confirmación. Revisa la configuración y los accesorios por perfil en Datos del caso antes de cotizar.");
+    return;
+  }
+  if(fresh||fullRequest){
+    const quantity=norm.match(/\b(\d+)\s+(?:equipos|estaciones|puestos|computadoras)\b/)?.[1];
+    const budget=readBudget(norm);
+    if((quantity&&(!Number(quantity)||Number(quantity)>100000))||(budget!==null&&(budget<1||budget>1e9))){
+      say("Revisa la cantidad de equipos o el presupuesto del nuevo pedido.");return;
     }
+    const row=quantity?{...blankProfile(),name:"Equipos",qty:Number(quantity)}:blankProfile();
+    applyChatCase({company:"Solicitud por chat",city:"",budget:budget??"",demo:false,profiles:[row]},
+      "Empecé una nueva cotización. Indica si necesitas escritorios, laptops o una mezcla.",false);
+    if(quantity)guided="type";
     return;
   }
   if(guided){
@@ -637,7 +784,7 @@ function capture(message){
     const value=amount(budget[1]);
     if(value&&value<=1e9){data.budget=value;changed.push("presupuesto de "+money(value)+" MXN");}
   }
-  if(changed.length){invalidate();persist();renderCase();showTab(false);say("Actualicé "+changed.join(" y ")+". Completa tus perfiles y genera la cotización.");return;}
+  if(changed.length){applyChatCase(data,"Actualicé "+changed.join(" y ")+".");return;}
   if(/partner|garantia|stock|inventario/.test(norm)){say("Descarga la solicitud para que el partner Dell confirme precio, disponibilidad y garantía.");return;}
   say("Puedo separar escritorios, laptops y monitores. Prueba «38 escritorios, 19 laptops, la mitad de los escritorios con monitor y presupuesto de 600 mil».");
 }
