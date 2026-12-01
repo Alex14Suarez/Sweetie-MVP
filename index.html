@@ -394,6 +394,7 @@ async function generate(scroll=false){
     say("Para cotizar necesito el presupuesto y, por perfil, la cantidad, el tipo de equipo, el nivel, la RAM y el SSD.");
     return;
   }
+  correctionPending=false;
   id("warning").textContent="";
   invalidate();
   const request=quoteRequest;
@@ -678,7 +679,12 @@ function editQuote(text){
   if(!changed.length)return null;
   return {case:{...data,budget:budget??data.budget,profiles:rows.length?rows:[blankProfile()]},changed};
 }
+let beforeChatChange=null;
+let correctionPending=false;
+
 function applyChatCase(next,message,recalculate=true){
+  beforeChatChange=structuredClone(data);
+  correctionPending=false;
   data={...next,demo:false,company:next.demo?"Solicitud por chat":next.company};guided=null;invalidate();persist();renderCase();
   id("warning").textContent="";
   say(message);
@@ -687,8 +693,86 @@ function applyChatCase(next,message,recalculate=true){
     void generate(true);
   }else say("Faltan datos para cotizar. Puedes completarlos en Datos del caso.");
 }
+function correctionText(text){
+  const equipment="(?:laptops?|portatiles?|portatil|escritorios?|equipos de escritorio)";
+  const remove=text.match(new RegExp("^\\s*(?:no\\s+(?:pedi|quiero|necesito|incluyas|pongas)|(?:sin|quita(?:me)?|elimina))\\s+(?:(?:las?|los?|ningun[ao]?)\\s+)?("+equipment+")\\s*[.!]?$"));
+  if(remove)return {removeType:/escritorio/.test(remove[1])?"desktop":"laptop"};
+  const swap=text.match(new RegExp("\\ben\\s+(?:vez|lugar)\\s+de\\s+(\\d+)\\s+("+equipment+")\\s*[,;]?\\s*(?:(?:quiero|necesito|pon|deja|que sean|son)\\s+)?(\\d+)(?:\\s+("+equipment+"))?\\s*[.!]?$"));
+  if(swap){
+    const kind=word=>/escritorio/.test(word)?"desktop":"laptop";
+    return {from:Number(swap[1]),to:Number(swap[3]),type:kind(swap[2]),newType:kind(swap[4]||swap[2])};
+  }
+  const number=text.match(new RegExp("^(?:mejor\\s+)?(?:que sean|son|deja(?:me)?(?: con)?|pon(?:me)?)\\s+(\\d+)\\s+("+equipment+")\\b"));
+  if(number)return {command:"cambia a "+number[1]+" "+number[2]+text.slice(number[0].length)};
+  const accessory="(?:monitores?|teclados?|mouse|ratones?|diademas?|headsets?)";
+  const without=text.replace(new RegExp("^(?:mejor\\s+|pero\\s+)?(?:sin|no\\s+(?:pedi|quiero|necesito|incluyas))\\s+(?:(?:el|la|los|las)\\s+)?(?="+accessory+"\\b)"),"quita ");
+  return {command:without};
+}
+function activeCorrection(){
+  const summary=data.profiles.filter(row=>Number(row.qty)>0)
+    .map(row=>row.qty+" "+(row.name||formats[row.type]||"equipos"));
+  const examples=data.profiles.length>1?"«Quita las laptops», «Sin monitores en los escritorios» o «Cambia el presupuesto a 450 mil»":"«Que sean 20 laptops», «Sin monitores» o «Cambia el presupuesto a 450 mil»";
+  return (summary.length?"En el borrador tengo "+summary.join(", ")+". ":"")+"¿Qué debo cambiar? Puedes escribir "+examples+"."+
+    (beforeChatChange?" También puedes decir «Deshaz el último cambio».":"");
+}
 function capture(message){
-  const norm=normalizeMessage(message);
+  let norm=normalizeMessage(message).trim().replace(/^no[,;]\s*/,"");
+  const undo=/^(?:deshaz|deshacer|revierte|revertir|deshace)(?:\s+(?:el\s+)?(?:ultimo\s+)?cambio)?[.!]?$|^(?:vuelve|regresa|volver) a (?:la cotizacion anterior|lo anterior)[.!]?$/.test(norm);
+  if(undo){
+    if(!beforeChatChange){say("No tengo un cambio previo del chat para deshacer. "+activeCorrection());return;}
+    data=beforeChatChange;
+    beforeChatChange=null;guided=null;correctionPending=false;
+    invalidate();persist();renderCase();
+    id("warning").textContent="";
+    say("Restauré el pedido que tenías antes del último cambio del chat.");
+    if(data.budget&&data.profiles.every(row=>Number(row.qty)>0&&row.type&&row.tier&&row.ram&&row.ssd))void generate(true);
+    return;
+  }
+  const hasCorrection=/\b(?:pero|necesito|quiero|deberia|deben|pon|cambia|deja|son|en vez|en lugar|presupuesto|laptops?|escritorios?|monitores?|teclados?|mouse|diademas?)\b/.test(
+    norm.replace(/\b(?:no (?:quiero|necesito) esto|eso no es lo que (?:quiero|necesito)|esto no es lo que (?:quiero|necesito))\b/g,""));
+  const rejection=/\b(?:(?:esto|eso|asi) no (?:pedi|era|es|lo pedi|es lo que pedi|es lo que quiero|es lo que necesito)|no (?:es|era) lo que (?:pedi|solicite)|no pedi (?:esto|eso)|no (?:quiero|necesito) (?:esto|eso)|(?:esta|quedo) mal|(?:te equivocaste|entendiste mal|no me entendiste))\b/.test(norm)||
+    /^(?:no|incorrecto|equivocado)[.!]?$/.test(norm)&&guided!=="accessoriesConfirmed";
+  if(rejection){
+    const next=norm.match(/(?:[,;:.]\s*|\bpero\s+)((?:mejor\s+)?(?:necesito|quiero|requiero|cambia|quita|agrega|pon|que sean|son|sin|en vez|en lugar|con presupuesto)\b[\s\S]+)$/)?.[1];
+    if(next&&hasCorrection){capture(next);return;}
+    guided=null;correctionPending=true;invalidate();
+    id("warning").textContent="Cotización en revisión. Indica el cambio en el chat o edita el pedido.";
+    say("Entendí mal tu pedido. Pausé la cotización. "+activeCorrection());
+    return;
+  }
+  const correction=correctionText(norm);
+  if(correction.removeType){
+    const rows=data.profiles.filter(row=>row.type!==correction.removeType);
+    const label=correction.removeType==="laptop"?"laptops":"escritorios";
+    if(rows.length===data.profiles.length){say("El pedido actual ya está sin "+label+".");return;}
+    applyChatCase({...data,profiles:rows.length?rows:[blankProfile()]},
+      "Quité todos los "+(label==="laptops"?"equipos portátiles":"escritorios")+" del pedido.");
+    return;
+  }
+  if(correction.from!==undefined){
+    const rows=structuredClone(data.profiles);
+    const target=rows.filter(row=>row.type===correction.type&&Number(row.qty)===correction.from);
+    if(target.length!==1||correction.to<1||correction.to>100000){
+      say("No pude identificar un solo perfil con esa cantidad. Dime qué perfil quieres cambiar o ajusta sus datos en el formulario.");return;
+    }
+    const row=target[0];
+    if(correction.type!==correction.newType){
+      row.type=correction.newType;
+      row.name=correction.newType==="laptop"?"Laptops":"Escritorios";
+    }
+    row.qty=correction.to;
+    applyChatCase({...data,profiles:rows},"Ajusté el perfil a "+correction.to+" "+row.name.toLowerCase()+".");
+    return;
+  }
+  norm=correction.command;
+  if(correctionPending){
+    const shorthand=norm.match(/^(?:(\d+)\s+(laptops?|portatiles?|portatil|escritorios?))[.!]?$/);
+    if(shorthand&&data.profiles.some(row=>row.type===(/^escritorio/.test(shorthand[2])?"desktop":"laptop"))){
+      norm="cambia a "+shorthand[1]+" "+shorthand[2];
+    }
+    const moneyOnly=norm.match(/^\$?\s*(\d[\d,.]*\s*(?:millones?|millon|mil|pesos|mxn))(?:\s+de presupuesto)?[.!]?$/);
+    if(moneyOnly)norm="presupuesto de "+moneyOnly[1];
+  }
   if(/^(?:generar|ver|calcular|recalcular) (?:la )?(?:cotizacion|propuesta)$|^cotizar$/.test(norm)){void generate(true);return;}
   const fresh=/\b(?:nueva cotizacion|nuevo pedido|nuevo caso|otra cotizacion|otro pedido|desde cero|empezar de nuevo)\b/.test(norm);
   const clear=/^(?:borra|borrar|elimina|eliminar|descarta|descartar|reinicia|reiniciar)\s+(?:la\s+)?(?:cotizacion|propuesta|solicitud|caso)(?:\s+(?:anterior|actual))?[.!]?$/.test(norm);
@@ -705,7 +789,7 @@ function capture(message){
       "Limpié la cotización en pantalla. ¿Qué equipos necesitas y con qué presupuesto?",false);
     return;
   }
-  const fullRequest=/^(?:hola[, ]+)?(?:ahora\s+)?(?:necesito|requiero|quiero|cotiza(?:me)?)\s+\d+\s+/.test(norm);
+  const fullRequest=/^(?:hola[, ]+)?(?:ahora\s+)?(?:(?:solo\s+)?(?:necesito|requiero|quiero|cotiza(?:me)?)|solo)\s+\d+\s+/.test(norm);
   const amend=!fresh&&!fullRequest&&(/\b(?:agrega(?:r|me|le|les)?|anade(?:me|le|les)?|suma|incluye(?:me|le|les)?|quita(?:r|me|le|les)?|elimina|resta|cambia(?:r|me|le|les)?|ajusta|sube|baja|pon(?:me|le|les)?)\b/.test(norm)||
     /^(?:ahora\s+)?(?:con (?:un )?)?presupuesto\b/.test(norm));
   if(amend&&(!guided||report||/\b(?:agrega|quita|cambia|ajusta|sube|baja)\b/.test(norm))){
@@ -786,11 +870,11 @@ function capture(message){
   }
   if(changed.length){applyChatCase(data,"Actualicé "+changed.join(" y ")+".");return;}
   if(/partner|garantia|stock|inventario/.test(norm)){say("Descarga la solicitud para que el partner Dell confirme precio, disponibilidad y garantía.");return;}
-  say("Puedo separar escritorios, laptops y monitores. Prueba «38 escritorios, 19 laptops, la mitad de los escritorios con monitor y presupuesto de 600 mil».");
+  say(correctionPending?"Todavía no puedo aplicar ese cambio. "+activeCorrection():"¿Quieres modificar el pedido actual o empezar otro? Indica el equipo, la cantidad o el accesorio que quieres cambiar.");
 }
 function replaceCase(next,message){
   if(!data.demo&&data.company&&!window.confirm("¿Reemplazar el caso actual?"))return false;
-  data=next;guided=null;invalidate();persist();renderCase();showTab(false);
+  data=next;guided=null;correctionPending=false;beforeChatChange=null;invalidate();persist();renderCase();showTab(false);
   id("warning").textContent="";
   id("log").replaceChildren();
   say(message);
