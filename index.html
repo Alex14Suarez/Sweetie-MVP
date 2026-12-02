@@ -87,6 +87,8 @@ const inventory = [
   ["pro14","standard",16,1024,18,17300],["pro14","advanced",16,512,12,19100],
   ["pro14","advanced",32,512,12,20500],["pro14","advanced",32,1024,10,21900]
 ].map(([product,tier,ram,ssd,stock,price])=>({product,tier,ram,ssd,stock,price}));
+const demoInventory = inventory.map(lot=>lot.product==="refurb"&&lot.tier==="standard"&&lot.ram===8&&lot.ssd===256?
+  {...lot,id:"DEMO-OPT7010",shipped_on:"2023-08-15",remaining_years:2,cosmetic_grade:"B",erasure_certified:false,simulated:true}:lot);
 const blankProfile = () => ({name:"",qty:"",type:"",tier:"",ram:"",ssd:"",monitor:0,keyboard:0,mouse:0,headset:0,spec:"",accessoriesConfirmed:false});
 const demo = () => ({company:"Contacto Valle (simulado)",city:"Naucalpan, Estado de México",budget:200000,demo:true,profiles:[
   {...blankProfile(),name:"Agentes de atención",qty:20,type:"desktop",tier:"standard",ram:8,ssd:256,
@@ -150,14 +152,18 @@ function selectField(field,label,options,value,prompt){
   return '<label>'+label+'<select data-field="'+field+'" '+(prompt?'required><option value="">'+prompt+'</option>':'>')+
     optionList(options,value)+'</select></label>';
 }
+const voiceTerms=/\b(?:voz|llamadas?|softphone|marcador(?:es)?|cobranza|call[\s-]+cent(?:er|re)s?|telefonia|audio)\b/;
+const remoteDesktopTerms=/\bescritorios?\s+remot[oa]s?\b/g;
+const needsVoice=text=>voiceTerms.test(text)&&!/\bsin\s+(?:llamadas?|diademas?|headsets?|voz)\b/.test(text);
 function recommendOperation(description,requestedType){
   const text=normalizeMessage(description);
-  if(!/\b(?:voz|llamadas?|ventas|cobranza|atencion|servicio|chat|correo|crm|navegador|teams|zoom|excel|power bi|analisis|datos|reportes|supervision|virtual|remot[oa]s?|hibrid[oa]s?|presencial(?:es)?|oficina|turnos?|monitores?|pantallas?|computo|operacion)\b/.test(text))return null;
+  const workplace=text.replace(remoteDesktopTerms," ");
+  const voice=needsVoice(text);
+  if(workplace===text&&!voiceTerms.test(text)&&!/\b(?:ventas|atencion|servicio|chat|correo|crm|navegador|teams|zoom|excel|power bi|analisis|datos|reportes|supervision|virtual|remot[oa]s?|hibrid[oa]s?|presencial(?:es)?|oficina|turnos?|monitores?|pantallas?|computo|operacion|casa|movilidad|campo)\b/.test(text))return null;
   const heavy=/\b(?:power bi|analisis|datos masivos|reportes pesados|excel avanzado|maquinas virtuales|edicion de video)\b/.test(text);
   const multitask=/\b(?:simultaneo|varias apps|multiples aplicaciones|teams|zoom|supervision|videollamadas)\b/.test(text);
   const large=/\b(?:archivos grandes|video local|grabaciones locales|base de datos local)\b/.test(text);
-  const remote=/\b(?:remot[oa]s?|hibrid[oa]s?|casa|movilidad|campo)\b/.test(text);
-  const voice=/\b(?:voz|llamadas?|softphone|telefonia|audio)\b/.test(text)&&!/\bsin (?:llamadas|diadema|voz)\b/.test(text);
+  const remote=/\b(?:remot[oa]s?|hibrid[oa]s?|casa|movilidad|campo)\b/.test(workplace);
   const full=/\b(?:estaciones completas|estacion completa|paquete completo|con todos los accesorios)\b/.test(text);
   const screens=text.match(/\b(dos|2|un[oa]?|1|cero|0)\s+(?:monitores?|pantallas?)\b/)?.[1];
   const days=/\b(?:24\s*\/\s*7|tres turnos|3 turnos|turnos continuos)\b/.test(text);
@@ -174,7 +180,7 @@ function recommendOperation(description,requestedType){
   ].filter(Boolean).join(" ");
   return {type,tier:heavy?"advanced":"standard",ram,ssd,monitor,keyboard:full||/\bteclados?\b/.test(text)&&!/\bsin teclado\b/.test(text)?1:0,
     mouse:full||/\b(?:mouse|raton)\b/.test(text)&&!/\bsin (?:mouse|raton)\b/.test(text)?1:0,
-    headset:!/\bsin diadema\b/.test(text)&&(voice||full||/\bdiademas?\b/.test(text))?1:0,accessoriesConfirmed:true,operation:description,rationale};
+    headset:!/\bsin\s+(?:diademas?|headsets?)\b/.test(text)&&(voice||full||/\b(?:diademas?|headsets?)\b/.test(text))?1:0,accessoriesConfirmed:true,operation:description,rationale};
 }
 function renderCase(openIndex=0){
   for(const field of ["company","city","budget"]) id("editor").elements[field].value=data[field];
@@ -328,7 +334,7 @@ function planQuote(input,lots,peripherals){
   return {counts:best.counts,optimal};
 }
 
-function calculate(input,lots=inventory,peripherals=accessories){
+function calculate(input,lots=input.demo?demoInventory:inventory,peripherals=accessories){
   const sellable=lots.filter(lot=>["refurb","latitude"].includes(lot.product));
   const budget=Number(input.budget);
   const plan=planQuote({...input,profiles:input.profiles.map(row=>row.newOnly?{...row,qty:0}:row)},sellable,peripherals);
@@ -346,7 +352,7 @@ function calculate(input,lots=inventory,peripherals=accessories){
       if(!lot.stock||catalog[lot.product]?.type!==row.type||lot.tier!==row.tier||lot.ram!==Number(row.ram)||lot.ssd!==Number(row.ssd))continue;
       const units=Math.min(pending,lot.stock),subtotal=units*lot.price,unitPrice=lot.price+fee;
       row.lines.push({product:lot.product,price:lot.price,units,subtotal,unitPrice,history:lot.id?{
-        id:lot.id,tags:lot.service_tags,shipped:lot.shipped_on,life:lot.remaining_years,
+        id:lot.id,simulated:lot.simulated,tags:lot.service_tags,shipped:lot.shipped_on,life:lot.remaining_years,
         grade:lot.cosmetic_grade,erased:lot.erasure_certified,method:lot.erasure_method,certificate:lot.erasure_certificate
       }:null});
       lot.stock-=units;
@@ -393,12 +399,12 @@ function calculate(input,lots=inventory,peripherals=accessories){
   const comparedTotal=comparable.reduce((sum,row)=>sum+row.lines.reduce((price,line)=>price+line.units*line.unitPrice,0),0);
   return {...quote,pool:Math.ceil(assigned*0.05),compared,benchmark,savings:benchmark-comparedTotal};
 }
-const dellVerify="https://www.dell.com/support/incidents-online/es-mx/contactus/dynamic";
+const dellVerify="https://www.dell.com/support/home/es-mx";
 function historyText(item){
   const tags=item.tags?.length?item.tags.join(", "):"pendientes de cargar";
   const certificate=item.erased===true?"registrado"+(item.method?" · "+item.method:"")+(item.certificate?" · Folio "+item.certificate:""):
     item.erased===false?"pendiente de certificar":"pendiente de confirmar";
-  return "Service Tags del lote: "+tags+" · Embarque original: "+(item.shipped||"pendiente")+" · Vida estimada restante: "+
+  return (item.simulated?"Datos simulados · ":"")+"Service Tags del lote: "+tags+" · Embarque original: "+(item.shipped||"pendiente")+" · Vida estimada restante: "+
     (item.life==null?"pendiente":item.life+" años")+" · Grado: "+(item.grade||"pendiente")+" · Borrado: "+certificate;
 }
 function quoteHistory(report){
@@ -437,8 +443,8 @@ function renderResults(){
   const recommendations=report.recommendations?.length?'<div class="pitch-note"><h4>Recomendaciones externas de equipo nuevo</h4><ul>'+
     report.recommendations.map(item=>'<li>'+item.units+' · '+esc(item.name)+' · Referencia nueva de hardware: '+money(item.reference)+' MXN sin IVA por equipo '+(item.required?'(pedido de equipo nuevo)':'(faltante de inventario reacondicionado)')+'.</li>').join("")+
     '</ul><p>Cotízalo con tu partner Dell Gold. Sugar Cube no vende estos equipos y su importe queda fuera del total.</p></div>':'';
-  const history=report.assigned?'<div class="pitch-note"><h4>Historial verificable por lote</h4>'+
-    (quoteHistory(report).map(item=>'<p><strong>Lote '+esc(item.id)+'</strong> · '+esc(historyText(item))+'</p>').join("")||'<p>Historial pendiente de cargar para los lotes de demostración.</p>')+
+  const history=report.assigned?'<div class="pitch-note"><h4>Historial por lote</h4>'+
+    (quoteHistory(report).map(item=>'<p><strong>Lote '+esc(item.id)+'</strong> · '+esc(historyText(item))+'</p>').join("")||'<p>Historial pendiente de cargar para los lotes cotizados.</p>')+
     '<p><a href="'+dellVerify+'" target="_blank" rel="noopener noreferrer">Verificar Service Tag en Dell ↗</a></p></div>':'';
   id("review").innerHTML='<h3>'+esc(data.company)+'</h3><p class="sub">'+esc(data.city||"Sede por confirmar")+' · Presupuesto '+money(report.budget)+' MXN sin IVA</p>'+
     '<div class="summary-grid"><div class="summary-item"><span>Equipos cotizados</span><strong>'+report.assigned+' de '+report.requested+'</strong></div>'+
@@ -491,7 +497,7 @@ async function generate(scroll=false){
   startProposal();
   const input=structuredClone(data);
   try{
-    const cloud=await getQuoteInventory();
+    const cloud=input.demo?null:await getQuoteInventory();
     if(request!==quoteRequest)return;
     report=cloud?{...calculate(input,cloud.lots,cloud.peripherals),userId:cloud.userId,id:crypto.randomUUID()}:calculate(input);
   }catch{
@@ -667,7 +673,9 @@ function interpretMix(text){
       if(/\b(?:la mitad|solo|solamente|\d+\s+de\s+los|\d+\s*%)\b/.test(specification)){review=true;continue;}
       row[key]=1;
     }
-    if(!ramText&&!ssdText&&!cpu&&/\b(?:crm|llamadas?|atencion|ventas|teams|excel|power bi|analisis|presencial|remot[oa]s?|oficina)\b/.test(specification)){
+    if(needsVoice(specification)&&!/\b(?:diademas?|headsets?)\b/.test(specification))row.headset=1;
+    if(!ramText&&!ssdText&&!cpu&&(voiceTerms.test(specification)||
+      /\b(?:crm|atencion|ventas|teams|excel|power bi|analisis|presencial|remot[oa]s?|oficina)\b/.test(specification))){
       const inferred=recommendOperation(specification,group.type);
       if(inferred){
         Object.assign(row,inferred);
